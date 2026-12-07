@@ -1,5 +1,6 @@
 """Prompt templates for each agent step: plan generation, question generation, answer scoring."""
 
+
 from app.llm.base_prompts import JSON_ONLY_INSTRUCTION
 
 PLAN_GENERATION_PROMPT = f"""

@@ -12,6 +12,7 @@ allows the generated plan to adapt to the individual user instead of
 producing generic interview preparation advice.
 """
 
+
 import json
 from typing import Optional
 
