@@ -1,8 +1,11 @@
-"""Cover letter generation ONLY."""
+"""Cover letter generation ONLY (orchestrated via LangGraph + @tool)."""
 import json
 import logging
+from typing import TypedDict
 
 import requests
+from langchain_core.tools import tool
+from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, field_validator
 from app.config import settings
 from app.llm.client import complete
@@ -124,19 +127,153 @@ def critique_cover_letter(letter, job_title, company, job_description,
     }
 
 
-def generate_cover_letter_with_critique(summary, job_title, company,
-                                        job_description, bullets , max_revisions=3 ,pass_score =8):
-    brief = research_company(company, job_title)
-    letter = draft_cover_letter(summary, job_title, company, job_description, brief, bullets)
+@tool
+def research_company_tool(company: str, job_title: str) -> str:
+    """Search the web for company overview and recent news, then summarize into a brief."""
+    return research_company(company, job_title)
 
-    for _ in range(max_revisions):
-        critique = critique_cover_letter(
-            letter, job_title, company, job_description, brief, summary, bullets
-        )
-        if critique["score"] >= pass_score and not critique["issues"]:
-            break
-        letter = draft_cover_letter(
-            summary, job_title, company, job_description, brief, bullets,
-            previous=letter, feedback=critique,
-        )
-    return letter, brief
+
+@tool
+def draft_cover_letter_tool(
+    summary: str,
+    job_title: str,
+    company: str,
+    job_description: str,
+    company_brief: str,
+    bullets: list[str],
+    previous: str | None = None,
+    feedback: dict | None = None,
+) -> str:
+    """Draft a tailored cover letter, optionally revising a previous draft using critique feedback."""
+    return draft_cover_letter(
+        summary, job_title, company, job_description,
+        company_brief, bullets, previous=previous, feedback=feedback,
+    )
+
+
+@tool
+def critique_cover_letter_tool(
+    letter: str,
+    job_title: str,
+    company: str,
+    job_description: str,
+    company_brief: str,
+    summary: str,
+    bullets: list[str],
+) -> dict:
+    """Evaluate a cover letter draft and return a score (1-10) and actionable issues."""
+    return critique_cover_letter(
+        letter, job_title, company, job_description,
+        company_brief, summary, bullets,
+    )
+
+
+TOOLS = [research_company_tool, draft_cover_letter_tool, critique_cover_letter_tool]
+
+
+class CoverLetterState(TypedDict):
+    summary: str
+    job_title: str
+    company: str
+    job_description: str
+    bullets: list[str]
+    max_revisions: int
+    pass_score: int
+    brief: str
+    letter: str
+    critique: dict | None
+    revision: int
+
+
+def _research_node(state: CoverLetterState) -> dict:
+    brief = research_company_tool.invoke({
+        "company": state["company"],
+        "job_title": state["job_title"],
+    })
+    return {"brief": brief}
+
+
+def _draft_node(state: CoverLetterState) -> dict:
+    is_revision = state.get("critique") is not None
+    letter = draft_cover_letter_tool.invoke({
+        "summary": state["summary"],
+        "job_title": state["job_title"],
+        "company": state["company"],
+        "job_description": state["job_description"],
+        "company_brief": state["brief"],
+        "bullets": state["bullets"],
+        "previous": state["letter"] if is_revision else None,
+        "feedback": state["critique"] if is_revision else None,
+    })
+    return {
+        "letter": letter,
+        "revision": state["revision"] + (1 if is_revision else 0),
+    }
+
+
+def _critique_node(state: CoverLetterState) -> dict:
+    critique = critique_cover_letter_tool.invoke({
+        "letter": state["letter"],
+        "job_title": state["job_title"],
+        "company": state["company"],
+        "job_description": state["job_description"],
+        "company_brief": state["brief"],
+        "summary": state["summary"],
+        "bullets": state["bullets"],
+    })
+    return {"critique": critique}
+
+
+def _after_draft(state: CoverLetterState) -> str:
+    if state["revision"] >= state["max_revisions"]:
+        return "done"
+    return "critique"
+
+
+def _after_critique(state: CoverLetterState) -> str:
+    critique = state["critique"] or {}
+    if critique.get("score", 0) >= state["pass_score"] and not critique.get("issues"):
+        return "done"
+    return "revise"
+
+
+def _build_cover_letter_graph():
+    graph = StateGraph(CoverLetterState)
+    graph.add_node("research", _research_node)
+    graph.add_node("draft", _draft_node)
+    graph.add_node("critique", _critique_node)
+
+    graph.add_edge(START, "research")
+    graph.add_edge("research", "draft")
+    graph.add_conditional_edges(
+        "draft",
+        _after_draft,
+        {"critique": "critique", "done": END},
+    )
+    graph.add_conditional_edges(
+        "critique",
+        _after_critique,
+        {"revise": "draft", "done": END},
+    )
+    return graph.compile()
+
+
+cover_letter_graph = _build_cover_letter_graph()
+
+
+def generate_cover_letter_with_critique(summary, job_title, company,
+                                        job_description, bullets, max_revisions=3, pass_score=8):
+    result = cover_letter_graph.invoke({
+        "summary": summary,
+        "job_title": job_title,
+        "company": company,
+        "job_description": job_description,
+        "bullets": bullets,
+        "max_revisions": max_revisions,
+        "pass_score": pass_score,
+        "brief": "",
+        "letter": "",
+        "critique": None,
+        "revision": 0,
+    })
+    return result["letter"], result["brief"]
